@@ -13,7 +13,7 @@ from threading import BoundedSemaphore, Lock
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .commands import Comparison, Incoming, Reply
+from .commands import Comparison, Incoming, Reply, Report
 
 
 logger = logging.getLogger(__name__)
@@ -130,6 +130,11 @@ class FeishuClient:
             raise ValueError("Invalid Feishu chat owner")
         if isinstance(text, Comparison):
             msg_type, content_name, content = "interactive", "card", _comparison_card(text)
+        elif isinstance(text, Report):
+            msg_type, content_name, content = "interactive", "card", {
+                "header": {"title": {"tag": "plain_text", "content": text.title}},
+                "elements": [{"tag": "div", "text": {"tag": "plain_text", "content": text.body}}],
+            }
         else:
             msg_type, content_name, content = "text", "content", {"text": text}
         if is_group and self._webhook_url and chat_id == self._webhook_chat_id:

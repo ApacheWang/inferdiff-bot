@@ -2,11 +2,15 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from math import isfinite
 from pathlib import Path
 import secrets
 import sqlite3
+from urllib.parse import unquote
 
+from .checker import GRADES
 from .crypto import decrypt_secret, encrypt_secret
+from .privacy import REDACTED, contains_secrets, redact_secrets
 
 
 MONITOR_QUOTA = 10
@@ -35,6 +39,24 @@ class Monitor:
     last_grade: str | None = None
     last_checked_at: float | None = None
     lease_token: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorSummary:
+    id: int
+    label: str
+    interval_min: int
+    last_grade: str | None
+    last_status: str | None
+    last_checked_at: float | None
+    consecutive_failures: int
+    uptime_pct: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class WatchSummary:
+    expiry: int | None
+    monitors: tuple[MonitorSummary, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,7 +184,9 @@ class Store:
     def add_monitor(
         self, owner: str, label: str, url: str, model: str, api_key: str, interval_min: int, now: float,
     ) -> Monitor:
-        if not api_key or any(api_key in field for field in (label, url, model)):
+        metadata = (label, url, model)
+        fields = (*metadata, *(unquote(field) for field in metadata))
+        if not api_key or any(api_key in field for field in fields) or any(map(contains_secrets, metadata)):
             raise ValueError("Supply the credential only in the API key field.")
         next_run_at = now + interval_min * 60
         token = secrets.token_hex(16)
@@ -171,9 +195,12 @@ class Store:
             license_row = db.execute("SELECT expiry FROM chat_licenses WHERE chat_id = ?", (owner,)).fetchone()
             if not license_row or license_row["expiry"] <= now:
                 raise NoLicense
-            count = db.execute("SELECT COUNT(*) FROM monitors WHERE chat_id = ?", (owner,)).fetchone()[0]
-            if count >= MONITOR_QUOTA:
+            rows = db.execute("SELECT id, api_key FROM monitors WHERE chat_id = ?", (owner,)).fetchall()
+            if len(rows) >= MONITOR_QUOTA:
                 raise QuotaExceeded
+            keys = self._owned_keys(owner, rows)
+            if any(key in field for key in keys.values() if key for field in fields):
+                raise ValueError("Supply the credential only in the API key field.")
             insert = db.execute(
                 """INSERT INTO monitors (chat_id, label, url, model, api_key, interval_min,
                                          next_run_at, lease_until, lease_token)
@@ -195,6 +222,80 @@ class Store:
                 (owner,),
             ).fetchall()
         return [Monitor(**row) for row in rows]
+
+    def watch_summary(self, owner: str) -> WatchSummary:
+        with self._connect() as db:
+            rows = db.execute(
+                """WITH history AS (
+                       SELECT monitor_id, COUNT(*) AS total_runs, SUM(status = 'PASS') AS passed_runs,
+                              MAX(CASE WHEN status = 'PASS' THEN id END) AS last_pass_id
+                       FROM runs WHERE chat_id = ? GROUP BY monitor_id
+                   )
+                   SELECT l.expiry, m.id, m.label, m.api_key, m.interval_min,
+                          m.last_grade, m.last_status, m.last_checked_at,
+                          h.total_runs, h.passed_runs,
+                          CASE WHEN m.last_status = 'FAIL' THEN (
+                              SELECT COUNT(*) FROM runs AS r WHERE r.chat_id = l.chat_id AND r.monitor_id = m.id
+                              AND r.status = 'FAIL' AND r.id > COALESCE(h.last_pass_id, 0)
+                          ) ELSE 0 END AS consecutive_failures
+                   FROM chat_licenses AS l
+                   LEFT JOIN monitors AS m ON m.chat_id = l.chat_id
+                   LEFT JOIN history AS h ON h.monitor_id = m.id
+                   WHERE l.chat_id = ? ORDER BY m.id""",
+                (owner, owner),
+            ).fetchall()
+        monitor_rows = [row for row in rows if row["id"] is not None]
+        labels = self._safe_labels(owner, monitor_rows)
+        summaries = []
+        for row in monitor_rows:
+            grade, status, checked = row["last_grade"], row["last_status"], row["last_checked_at"]
+            total = row["total_runs"]
+            summaries.append(MonitorSummary(
+                row["id"], labels[row["id"]], row["interval_min"],
+                grade if grade in GRADES else None,
+                status if status in {"PASS", "FAIL"} else None,
+                checked if isinstance(checked, (int, float)) and isfinite(checked) else None,
+                row["consecutive_failures"], 100 * row["passed_runs"] / total if total else None,
+            ))
+        return WatchSummary(rows[0]["expiry"] if rows else None, tuple(summaries))
+
+    def _owned_keys(self, owner: str, rows: list[sqlite3.Row]) -> dict[int, str]:
+        keys = {}
+        for row in rows:
+            monitor_id = row["id"]
+            try:
+                keys[monitor_id] = decrypt_secret(self._secret, row["api_key"],
+                                                  context=self._key_context(owner, monitor_id))
+            except ValueError:
+                # An unreadable row cannot supply an authenticated credential.
+                continue
+        return keys
+
+    def _safe_labels(self, owner: str, rows: list[sqlite3.Row]) -> dict[int, str]:
+        keys = self._owned_keys(owner, rows)
+        envelopes = {row["api_key"] for row in rows if isinstance(row["api_key"], str)}
+        credentials = sorted(filter(None, {*keys.values(), *envelopes}), key=len, reverse=True)
+
+        def redact(text: str) -> str:
+            for credential in credentials:
+                text = text.replace(credential, REDACTED)
+            return redact_secrets(text)
+
+        labels = {}
+        for row in rows:
+            monitor_id, label = row["id"], row["label"]
+            # A legacy label may contain its own unreadable key. Hide the entire label in that case.
+            if not keys.get(monitor_id) or not isinstance(label, str):
+                labels[monitor_id] = REDACTED
+                continue
+            label = redact(label)
+            decoded = unquote(label)
+            sanitized = redact(decoded)
+            if sanitized != decoded:
+                label = sanitized
+            printable = "".join(char if char.isprintable() else " " for char in label)
+            labels[monitor_id] = " ".join(redact(printable).split())[:80] or REDACTED
+        return labels
 
     def remove_monitor(self, owner: str, monitor_id: int) -> bool:
         # Telegram users can submit arbitrarily large integers. SQLite IDs are signed 64 bit.
@@ -292,7 +393,7 @@ class Store:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                """SELECT a.id, a.chat_id AS owner, a.monitor_id, m.label, a.action,
+                """SELECT a.id, a.chat_id AS owner, a.monitor_id, a.action,
                           a.grade, a.p0_count, a.lease_token
                    FROM alerts AS a
                    JOIN monitors AS m ON m.chat_id = a.chat_id AND m.id = a.monitor_id
@@ -308,12 +409,14 @@ class Store:
             ).fetchone()
             if not row:
                 return None
+            labels = db.execute("SELECT id, label, api_key FROM monitors WHERE chat_id = ?", (row["owner"],)).fetchall()
             token = secrets.token_hex(16)
             db.execute(
                 "UPDATE alerts SET lease_until = ?, lease_token = ? WHERE chat_id = ? AND monitor_id = ? AND id = ?",
                 (now + lease_seconds, token, row["owner"], row["monitor_id"], row["id"]),
             )
-        return replace(Alert(**row), lease_token=token)
+        label = self._safe_labels(row["owner"], labels)[row["monitor_id"]]
+        return Alert(**dict(row, label=label, lease_token=token))
 
     def ack_alert(self, alert: Alert, now: float, delivered: bool) -> None:
         scope = (alert.owner, alert.monitor_id, alert.id, alert.lease_token)

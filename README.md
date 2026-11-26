@@ -49,12 +49,26 @@ python -m pip install --no-deps "inferdiff>=0.1.1"
 | Command / 命令 | What it does / 用途 |
 | --- | --- |
 | `/start`, `/help` | Show the command guide and privacy pledge / 查看命令与隐私说明 |
-| `/check <base_url> <model> [api_key]` | Run C1–C8 once and return the grade, median TTFT, and P0 count / 单次检测，返回评级、首 token 延迟中位数和 P0 故障数 |
+| `/check <base_url> <model> [api_key] [--protocol openai\|anthropic\|gemini]` | Run a live protocol check with grade, median TTFT, and P0 count / 即时检测，返回评级、首 token 延迟中位数和 P0 故障数 |
+| `/audit <raw_sse_snippet>` | Check pasted SSE offline in a DM or group / 在私聊或群聊中离线审计粘贴的 SSE 片段 |
 | `/compare` | Compare two relays side by side / 并排对比两个中转 |
 | `/activate <pro_code>` or `/redeem <pro_code>` | Activate Pro in this DM until the signed expiration / 在当前私聊激活 Pro，有效期由代码签名确定 |
 | `/watch <label> <base_url> <model> <api_key> [interval_min]` | Add a Pro monitor and run a baseline check. The default interval is 15 minutes, with a range of 1–1440 and a quota of 10 monitors per chat. Labels with spaces can be quoted. / 添加监控并立即检测。默认 15 分钟，可选 1–1440 分钟，每个会话最多 10 个。带空格的名称可用引号。 |
-| `/monitors`, `/unwatch <id>`, `/status` | View, remove, and check the monitors and plan in this DM / 查看或删除当前私聊中的监控，查询套餐状态 |
+| `/monitors`, `/unwatch <id>` | View or remove monitors in this DM / 查看或删除当前私聊中的监控 |
+| `/status`, `/export` | View this DM’s Pro plan and watch health, or copy the summary as JSON / 查看当前私聊的 Pro 套餐及监控状态，或复制 JSON 摘要 |
 | `/lang zh` or `/lang en` | Set language for this chat / 设置当前会话语言 |
+
+`/check` defaults to OpenAI (C1–C8). Choose `--protocol anthropic` for the native Anthropic Messages probe (C9) or `--protocol gemini` for the native Gemini Generate Content probe (C10). Both require `inferdiff>=0.2`. With an older version, the bot returns a bilingual upgrade message before contacting the relay.
+
+`/check` 默认使用 OpenAI 协议（C1–C8）。`--protocol anthropic` 运行 Anthropic Messages 原生探针（C9），`--protocol gemini` 运行 Gemini Generate Content 原生探针（C10）。两者均需要 `inferdiff>=0.2`，旧版会在连接中转前返回双语升级提示。
+
+Paste the SSE lines in the same message as `/audit`. The bot redacts recognized credentials in memory and returns a grade and findings. It checks for truncated tool JSON reported as complete (D1), the Unicode replacement character U+FFFD (D2), colliding tool indices (D3), and missing usage (D4). The audit runs locally without relay or other HTTP requests. The chat platform still delivers the command and reply, so remove credentials before pasting.
+
+将 SSE 数据和 `/audit` 放在同一条消息内。机器人会在内存中遮盖识别到的凭据，并返回评级与发现项。审计检查工具 JSON 被截断却报告完成（D1）、Unicode 替换字符 U+FFFD（D2）、工具索引冲突（D3）和缺少用量信息（D4）。审计在本地完成，不发起 HTTP 请求。聊天平台仍会传递原消息和回复，粘贴前请先移除凭据。
+
+`/status` shows the Pro expiry and each configured watch's latest grade, pass/fail status, consecutive failures, uptime, and last check in UTC. Uptime is the percentage of saved checks that passed. Watches with no saved checks show a dash, and watches on expired plans are paused. `/export` returns the same watch metrics as copyable JSON. Both summaries use sanitized labels.
+
+`/status` 显示 Pro 到期时间，以及各监控的最新评级、通过或失败状态、连续失败次数、可用率和上次检查时间（UTC）。可用率按已保存的检查通过比例计算。没有检查记录时显示短横线，Pro 到期后监控暂停。`/export` 提供可复制的 JSON 摘要。两种摘要均会遮盖监控名称中的凭据。
 
 ```text
 /compare <urlA> <modelA> [keyA] | <urlB> <modelB> [keyB]
@@ -64,9 +78,9 @@ Put spaces around `|` and quote model names that contain spaces. Omit both keys 
 
 请在 `|` 两侧留空格，带空格的模型名用引号括起。群聊中可省略两个密钥来对比公开中转。结果包含评级、八项检测中的通过数、有效首 token 延迟中位数（毫秒）和 P0/P1 检测编号。先比较评级，再比较通过数、P0 故障数和 P1 警告数。各项相同则为平局。
 
-The Grade Card uses inferdiff's native grade. Watchdog treats `F` as failed, including upstream I/O errors. It sends `FAIL` alerts, suppresses repeats during the cooldown, and sends `RECOVERED` on the next passing check. Monitoring pauses when the Pro license expires. Send keys only in DMs. `/check` and `/compare` keep keys in memory for the request. `/watch` stores the key as authenticated `enc:v1` ciphertext in SQLite. Telegram key-bearing commands are deleted when platform permissions permit. Feishu retains the original user message in the chat unless the sender recalls it.
+The live Grade Card uses inferdiff's native grade. Watchdog treats `F` as failed, including upstream I/O errors. It sends `FAIL` alerts, suppresses repeats during the cooldown, and sends `RECOVERED` on the next passing check. Monitoring pauses when the Pro license expires. Send keys only in DMs. `/check` and `/compare` keep keys in memory for the request. `/watch` stores the key as authenticated `enc:v1` ciphertext in SQLite. Telegram attempts to delete key-bearing live commands when platform permissions permit. Feishu retains the original user message in the chat unless the sender recalls it.
 
-评级采用 inferdiff 的原始结果。`F` 代表检测失败，也包括上游连接或请求错误。定时监控会发送 `FAIL` 通知，冷却期间合并重复故障，恢复通过后发送 `RECOVERED` 通知。Pro 到期后暂停监控。请仅在私聊中发送密钥。`/check` 和 `/compare` 只在请求处理期间使用密钥，`/watch` 将密钥作为 `enc:v1` 认证密文保存到 SQLite。Telegram 会在平台权限允许时尝试删除含密钥的命令。飞书中的原始命令由发送者自行撤回。
+即时检测评级采用 inferdiff 的原始结果。`F` 代表检测失败，也包括上游连接或请求错误。定时监控会发送 `FAIL` 通知，冷却期间合并重复故障，恢复通过后发送 `RECOVERED` 通知。Pro 到期后暂停监控。请仅在私聊中发送密钥。`/check` 和 `/compare` 只在请求处理期间使用密钥，`/watch` 将密钥作为 `enc:v1` 认证密文保存到 SQLite。Telegram 会在平台权限允许时尝试删除含密钥的即时检测等在线命令。飞书中的原始命令由发送者自行撤回。
 
 ## Configuration / 配置项
 

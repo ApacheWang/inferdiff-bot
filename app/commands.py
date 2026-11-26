@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import time
@@ -10,39 +11,43 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from urllib.parse import unquote
 
-from .checker import GRADES, PROBE_IDS, CheckResult, RelayChecker, RelayTarget, UnsafeTarget
+from .audit import audit_sse
+from .checker import (
+    GRADES, PROBE_IDS, PROTOCOL_PROBES, CheckResult, ProtocolUnavailable, RelayChecker, RelayTarget, UnsafeTarget,
+)
 from .crypto import verify_pro_code
-from .storage import MONITOR_QUOTA, NoLicense, QuotaExceeded, Store
+from .privacy import contains_secrets
+from .storage import MONITOR_QUOTA, NoLicense, QuotaExceeded, Store, WatchSummary
 
 
 DEFAULT_INTERVAL_MIN = 15
+CHECK_USAGE = "/check <base_url> <model> [api_key] [--protocol openai|anthropic|gemini]"
 COMPARE_USAGE = "/compare <urlA> <modelA> [keyA] | <urlB> <modelB> [keyB]"
-KEY_PATTERN = re.compile(
-    r"\b(?:bearer\s+\S+|(?:x[-_]?)?api[-_]?key\s*[:=]|"
-    r"(?:sk-|rk-|AIza|AKIA|ghp_|github_pat_|xox[baprs]-|IDPRO-|INFER-PRO-)\S+)",
-    re.IGNORECASE,
-)
 
 HELP = {
     "en": (
         "inferdiff relay checks\n"
-        "/check <base_url> <model> [api_key]\n"
+        f"{CHECK_USAGE} · Anthropic and Gemini require inferdiff >= 0.2\n"
+        "/audit <raw_sse> · Audit pasted SSE offline in DMs or groups\n"
         f"{COMPARE_USAGE} · Compare two relays. Omit keys in groups.\n"
         "/activate <pro_code> or /redeem <pro_code> · Enable Watchdog\n"
         "/watch <label> <base_url> <model> <api_key> [interval_min]\n"
         "/monitors · List monitors\n/unwatch <id> · Remove a monitor\n"
-        "/status · Plan and monitor count\n/lang zh|en\n\n"
+        "/status · Pro plan and monitor health in this DM\n"
+        "/export · Copy the Watchdog summary as JSON\n/lang zh|en\n\n"
         "Send keys only in a DM. /check and /compare keys are never saved. "
         "Watchdog keys are encrypted at rest. Each chat manages its own monitors."
     ),
     "zh": (
         "inferdiff 中转检测\n"
-        "/check <base_url> <model> [api_key] · 即时检测\n"
+        f"{CHECK_USAGE} · Anthropic 和 Gemini 需要 inferdiff >= 0.2\n"
+        "/audit <raw_sse> · 在私聊或群聊中离线审计 SSE 片段\n"
         f"{COMPARE_USAGE} · 对比两个中转，群聊请省略密钥\n"
         "/activate <pro_code> 或 /redeem <pro_code> · 激活定时监控\n"
         "/watch <label> <base_url> <model> <api_key> [interval_min] · 添加监控\n"
         "/monitors · 查看监控\n/unwatch <id> · 删除监控\n"
-        "/status · 套餐与监控数量\n/lang zh|en · 切换语言\n\n"
+        "/status · 查看当前私聊的 Pro 套餐和监控状态\n"
+        "/export · 导出可复制的 JSON 监控摘要\n/lang zh|en · 切换语言\n\n"
         "请仅在私聊中发送密钥。/check 和 /compare 不保存密钥，定时监控的密钥加密存储。每个会话独立管理监控。"
     ),
 }
@@ -98,7 +103,32 @@ class Comparison:
                          "在私聊中使用 `/watch` 和 `/redeem IDPRO-...` 全天候监控两个中转。")
 
 
-Reply = str | Comparison
+@dataclass(frozen=True)
+class Report:
+    title: str
+    body: str
+    code: bool = False
+
+
+Reply = str | Comparison | Report
+
+
+def _check_options(args: list[str]) -> tuple[list[str], str | None]:
+    fields = []
+    protocols = []
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "--protocol":
+            protocols.append(next(remaining, ""))
+        elif arg.startswith("--protocol="):
+            protocols.append(arg.partition("=")[2])
+        else:
+            fields.append(arg)
+    if not protocols:
+        return fields, "openai"
+    if len(protocols) == 1 and protocols[0] in PROTOCOL_PROBES:
+        return fields, protocols[0]
+    return fields, None
 
 
 def _compare_sides(args: list[str]) -> tuple[list[str], list[str]] | None:
@@ -111,15 +141,13 @@ def _compare_sides(args: list[str]) -> tuple[list[str], list[str]] | None:
 def _contains_secret(command: str, args: list[str], text: str) -> bool:
     if command in {"watch", "activate", "redeem"} or (command == "check" and len(args) >= 3):
         return True
-    if KEY_PATTERN.search(unquote(text)):
+    if contains_secrets(text) or any(contains_secrets(arg) for arg in args):
         return True
     if command == "compare":
         sides = _compare_sides(args)
         if sides is None:
             return len(args) > 4
-        return any(len(side) > 2 or (side and any(char in side[0] for char in "@?#")) for side in sides) or any(
-            KEY_PATTERN.search(unquote(arg)) for arg in args
-        )
+        return any(len(side) > 2 or (side and any(char in side[0] for char in "@?#")) for side in sides)
     return command == "check" and bool(args) and any(char in args[0] for char in "@?#")
 
 
@@ -145,30 +173,76 @@ def _repeats_key(key: str | None, *values: str) -> bool:
     return key is not None and any(key in value or key in unquote(value) for value in values)
 
 
-def _expiry_text(expiry: int) -> str:
+def _utc_text(timestamp: float, *, seconds: bool = False) -> str:
     try:
-        return datetime.fromtimestamp(expiry, UTC).strftime("%Y-%m-%d %H:%M UTC")
+        pattern = "%Y-%m-%d %H:%M:%S UTC" if seconds else "%Y-%m-%d %H:%M UTC"
+        return datetime.fromtimestamp(timestamp, UTC).strftime(pattern)
     except (ValueError, OSError, OverflowError):
-        return str(expiry) + " UTC (Unix)"
+        return str(timestamp) + " UTC (Unix)"
 
 
 def format_card(result: CheckResult, lang: str) -> str:
     status_names = {"PASS": "通过", "WARN": "警告", "FAIL": "失败", "SKIP": "跳过", "ERROR": "错误"}
     lines = [localized(lang, f"Grade {result.grade}", f"评级 {result.grade}")]
-    for offset in (0, 4):
+    for offset in range(0, len(result.probe_ids), 4):
         lines.append(" · ".join(
             f"{pid} {localized(lang, status, status_names[status])}"
-            for pid, status in zip(PROBE_IDS[offset:offset + 4], result.probes[offset:offset + 4])
+            for pid, status in zip(result.probe_ids[offset:offset + 4], result.probes[offset:offset + 4])
         ))
     ttft = f"{result.ttft_ms:.1f} ms" if result.ttft_ms is not None else "—"
     lines.append(localized(lang, f"TTFT (median) {ttft}", f"TTFT（中位数）{ttft}"))
     if result.p0_count:
-        failed = ", ".join(pid for pid, status in zip(PROBE_IDS, result.probes) if status == "FAIL")
+        failed = ", ".join(pid for pid, status in zip(result.probe_ids, result.probes) if status == "FAIL")
         lines.append(localized(lang, f"🚨 {result.p0_count} P0 breaches · {failed}",
                                f"🚨 {result.p0_count} 项 P0 协议故障 · {failed}"))
     else:
         lines.append(localized(lang, "0 P0 breaches", "0 项 P0 协议故障"))
     return "\n".join(lines)
+
+
+def _audit(snippet: str, lang: str) -> Reply:
+    if not snippet:
+        return localized(lang, "Paste SSE lines after /audit.", "请在 /audit 后粘贴 SSE 数据。")
+    result = audit_sse(snippet)
+    descriptions = {
+        "D1": ("Truncated tool JSON reported as complete", "工具 JSON 被截断，但流报告已完成"),
+        "D2": ("Unicode replacement character (U+FFFD)", "出现 Unicode 替换字符（U+FFFD）"),
+        "D3": ("Colliding tool indices", "工具索引冲突"),
+        "D4": ("Missing usage", "缺少用量信息"),
+    }
+    lines = [f"{finding} · {localized(lang, *descriptions[finding])}" for finding in result.findings]
+    if result.malformed:
+        lines.append(localized(lang, "Malformed SSE data", "SSE 数据格式有误"))
+    if not lines:
+        lines.append(localized(lang, "No findings.", "未发现异常。"))
+    if result.redacted:
+        lines.append(localized(lang, "Credentials redacted.", "已遮盖凭据。"))
+    title = localized(lang, f"SSE audit · Grade {result.grade}", f"SSE 审计 · 评级 {result.grade}")
+    return Report(title, "\n".join(lines))
+
+
+def _export(summary: WatchSummary, state: str, lang: str) -> Report:
+    payload = {
+        "plan": state,
+        "pro_expiry_utc": _utc_text(summary.expiry) if summary.expiry is not None else None,
+        "monitors": [
+            {
+                "id": monitor.id,
+                "label": monitor.label,
+                "grade": monitor.last_grade,
+                "status": monitor.last_status,
+                "consecutive_failures": monitor.consecutive_failures,
+                "uptime_pct": round(monitor.uptime_pct, 1) if monitor.uptime_pct is not None else None,
+                "last_checked_utc": (
+                    _utc_text(monitor.last_checked_at, seconds=True) if monitor.last_checked_at is not None else None
+                ),
+            }
+            for monitor in summary.monitors
+        ],
+    }
+    # Break embedded Markdown fences while keeping the export valid JSON.
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("```", r"``\u0060")
+    return Report(localized(lang, "Watchdog export", "定时监控导出"), body, code=True)
 
 
 class Router:
@@ -185,10 +259,15 @@ class Router:
             return ""
         command_token = text.split(maxsplit=1)[0]
         command = command_token[1:].partition("@")[0].lower()
+        if command == "audit":
+            return _audit(text[len(command_token):].lstrip(), self.store.get_lang(message.owner))
         try:
             args = shlex.split(text)[1:]
         except ValueError:
             args = None
+        protocol = None
+        if command == "check" and args is not None:
+            args, protocol = _check_options(args)
         secret_input = _contains_secret(command, text.split()[1:] if args is None else args, text)
         if secret_input:
             _discard_source(message)
@@ -207,7 +286,7 @@ class Router:
                 return localized(args[0], "Language set to English.", "已切换为中文。")
             return "/lang zh|en"
         if command == "check":
-            return self._check(args, lang)
+            return self._check(args, protocol, lang)
         if command == "compare":
             return self._compare(args, lang)
         if command in {"activate", "redeem"}:
@@ -218,19 +297,29 @@ class Router:
             return self._monitors(message.owner, lang) if message.is_private else direct
         if command == "unwatch":
             return self._unwatch(message.owner, args, lang) if message.is_private else direct
-        if command == "status":
-            return self._status(message.owner, lang) if message.is_private else direct
+        if command in {"status", "export"}:
+            return self._status(message.owner, lang, export=command == "export") if message.is_private else direct
         return localized(lang, "Unknown command. See /help.", "未知命令，请查看 /help。")
 
-    def _check(self, args: list[str], lang: str) -> str:
-        if len(args) not in (2, 3):
-            return "/check <base_url> <model> [api_key]"
+    def _check(self, args: list[str], protocol: str | None, lang: str) -> str:
+        if len(args) not in (2, 3) or protocol is None:
+            return CHECK_USAGE
         url, model, *keys = args
         key = keys[0] if keys else None
         if not _valid_metadata(model, 128) or not _valid_key(key) or _repeats_key(key, url, model):
             return self._invalid_fields(lang)
+        if contains_secrets(url):
+            return self._unsafe(lang)
+        if contains_secrets(model):
+            return self._invalid_fields(lang)
         try:
-            return format_card(self.check(url, model, key), lang)
+            if protocol == "openai":
+                result = self.check(url, model, key)
+            else:
+                result = self.check(url, model, key, protocol=protocol)
+            return format_card(result, lang)
+        except ProtocolUnavailable:
+            return "This protocol requires inferdiff >= 0.2.\n此协议需要 inferdiff >= 0.2。"
         except UnsafeTarget:
             return self._unsafe(lang)
 
@@ -245,7 +334,7 @@ class Router:
             if not _valid_metadata(model, 128) or not _valid_key(key) or _repeats_key(key, *metadata):
                 return self._invalid_fields(lang)
             relays.append((url, model, key))
-        if any(KEY_PATTERN.search(unquote(value)) for value in metadata):
+        if any(contains_secrets(value) for value in metadata):
             return self._invalid_fields(lang)
         try:
             left, right = self.check.compare(*relays)
@@ -260,7 +349,7 @@ class Router:
             expiry = verify_pro_code(args[0], self.secret, now=int(self.clock()))
         except ValueError:
             return localized(lang, "Invalid or expired Pro code.", "Pro 激活码无效或已过期。")
-        expiry = _expiry_text(self.store.activate(owner, expiry))
+        expiry = _utc_text(self.store.activate(owner, expiry))
         return localized(lang, f"Pro active until {expiry}.", f"Pro 已激活，有效期至 {expiry}。")
 
     def _watch(self, owner: str, args: list[str], lang: str) -> str:
@@ -275,7 +364,7 @@ class Router:
         label, url, model, key = args[:4]
         if not _valid_metadata(label, 80) or not _valid_metadata(model, 128) or not _valid_key(key):
             return self._invalid_fields(lang)
-        if _repeats_key(key, label, url, model) or any(KEY_PATTERN.search(unquote(value)) for value in (label, url, model)):
+        if _repeats_key(key, label, url, model) or any(contains_secrets(value) for value in (label, url, model)):
             return self._invalid_fields(lang)
         interval = DEFAULT_INTERVAL_MIN
         if len(args) == 5:
@@ -292,6 +381,8 @@ class Router:
         except QuotaExceeded:
             return localized(lang, f"Monitor limit reached ({MONITOR_QUOTA} per chat).",
                              f"监控数量已达上限（每会话 {MONITOR_QUOTA} 个）。")
+        except ValueError:
+            return self._invalid_fields(lang)
         try:
             result = self.check(url, model, key)
         except UnsafeTarget:
@@ -303,7 +394,7 @@ class Router:
         return f"{added}\n{format_card(result, lang)}"
 
     def _monitors(self, owner: str, lang: str) -> str:
-        monitors = self.store.list_monitors(owner)
+        monitors = self.store.watch_summary(owner).monitors
         if not monitors:
             return localized(lang, "No monitors in this chat.", "此会话暂无监控。")
         unit = localized(lang, " min", " 分钟")
@@ -319,16 +410,39 @@ class Router:
             return localized(lang, "Monitor removed.", "已删除监控。")
         return localized(lang, "Monitor not found in this chat.", "此会话中未找到该监控。")
 
-    def _status(self, owner: str, lang: str) -> str:
-        expiry = self.store.license_expiry(owner)
-        count = len(self.store.list_monitors(owner))
+    def _status(self, owner: str, lang: str, *, export: bool) -> Report:
+        summary = self.store.watch_summary(owner)
+        expiry = summary.expiry
         if expiry is not None and expiry > self.clock():
-            plan = localized(lang, f"Pro active until {_expiry_text(expiry)}", f"Pro 有效期至 {_expiry_text(expiry)}")
+            state = "active"
+            plan = localized(lang, f"Pro active until {_utc_text(expiry)}", f"Pro 有效期至 {_utc_text(expiry)}")
         elif expiry is not None:
-            plan = localized(lang, "Pro expired · Watchdog paused", "Pro 已过期 · 定时监控已暂停")
+            state = "paused"
+            plan = localized(lang, f"Pro expired {_utc_text(expiry)} · Watchdog paused",
+                             f"Pro 已于 {_utc_text(expiry)} 到期 · 定时监控已暂停")
         else:
+            state = "free"
             plan = localized(lang, "Free plan · Watchdog requires Pro", "免费套餐 · 定时监控需要 Pro")
-        return f"{plan}\n" + localized(lang, f"Monitors {count}/{MONITOR_QUOTA}", f"监控 {count}/{MONITOR_QUOTA}")
+        if export:
+            return _export(summary, state, lang)
+        count = f"{len(summary.monitors)}/{MONITOR_QUOTA}"
+        sections = [plan + "\n" + localized(lang, f"Monitors {count}", f"监控 {count}")]
+        statuses = {"PASS": "通过", "FAIL": "失败", "—": "—"}
+        for monitor in summary.monitors:
+            grade = monitor.last_grade or "—"
+            status = monitor.last_status or "—"
+            failures = monitor.consecutive_failures
+            uptime = f"{monitor.uptime_pct:.1f}%" if monitor.uptime_pct is not None else "—"
+            checked = _utc_text(monitor.last_checked_at, seconds=True) if monitor.last_checked_at is not None else "—"
+            sections.append(f"#{monitor.id} {monitor.label}\n" + localized(
+                lang,
+                f"Grade {grade} · {status} · Uptime {uptime}\n"
+                f"Consecutive failures {failures} · Last checked {checked}",
+                f"评级 {grade} · {statuses[status]} · 可用率 {uptime}\n"
+                f"连续失败 {failures} 次 · 上次检查 {checked}",
+            ))
+        title = localized(lang, "Watchdog status", "定时监控状态")
+        return Report(title, "\n\n".join(sections))
 
     @staticmethod
     def _invalid_fields(lang: str) -> str:

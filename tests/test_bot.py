@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 from inferdiff.canary import C6_TARGET_TEXT
 
-from app.checker import RelayChecker, UnsafeTarget, _doctor
+from app.checker import CheckResult, RelayChecker, UnsafeTarget, _doctor
 from app.commands import Incoming, Router
 from app.crypto import issue_pro_code
 from app.feishu import FeishuClient, make_server
@@ -320,16 +320,120 @@ class BotTest(unittest.TestCase):
 
     def test_start_and_language(self):
         welcome = self.send_telegram("/start")
-        for command in ("/check", "/compare", "/activate", "/watch", "/monitors", "/unwatch", "/status", "/lang"):
+        for command in ("/check", "--protocol", "/audit", "/compare", "/activate", "/watch",
+                        "/monitors", "/unwatch", "/status", "/export", "/lang"):
             self.assertIn(command, welcome)
         self.assertRegex(welcome.lower(), r"private|dm")
         self.send_telegram("/lang zh")
         help_zh = self.send_telegram("/help")
         self.assertRegex(help_zh, "[\u4e00-\u9fff]")
-        self.assertIn("/compare", help_zh)
+        for command in ("/compare", "/audit", "/status", "/export", "--protocol"):
+            self.assertIn(command, help_zh)
         self.assertNotRegex(self.send_telegram("/help", chat_id=20), "[\u4e00-\u9fff]")
         self.send_telegram("/lang en")
         self.assertEqual(self.send_telegram("/start"), welcome)
+
+    def test_native_check_flags_keep_keyless_group_checks_available(self):
+        for protocol, probe in (("anthropic", "C9"), ("gemini", "C10")):
+            with self.subTest(protocol=protocol):
+                result = CheckResult("A+", ("PASS",), probe_ids=(probe,))
+                with patch.object(self.router, "check", return_value=result) as check:
+                    reply = self.send_telegram(
+                        f"/check {self.honest_url} {MODEL} --protocol {protocol}",
+                        chat_id=-100, chat_type="supergroup",
+                    )
+                    self.assertIn(f"{probe} PASS", reply)
+                    self.assertNotIn("C1 ", reply)
+                    check.assert_called_once_with(self.honest_url, MODEL, None, protocol=protocol)
+                    reply = self.send_telegram(
+                        f"/check --protocol {protocol} {self.honest_url} {MODEL} {API_KEY}",
+                        chat_id=-100, chat_type="supergroup",
+                    )
+                    self.assertIn("DM", reply)
+                    self.assertNotIn(API_KEY, reply)
+                    self.assertEqual(check.call_count, 1)
+
+    def test_audit_is_offline_on_both_platforms_and_keeps_raw_sse_out_of_replies(self):
+        webhook = self.start_feishu(custom_group=True)
+        snippet = (
+            "x-api-key: opaque-audit-secret\n"
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":'
+            '{"arguments":"{\\"value\\":"}}]},"finish_reason":"stop"}]}\n\n'
+            'data: {"usage":{"total_tokens":8},"choices":[]}\n\n'
+            "data: [DONE]"
+        )
+        command = f"/audit\n{snippet}\n: Bearer audit-bearer-secret {API_KEY}"
+        start = len(self.platforms.calls)
+        output = io.StringIO()
+        with patch.object(self.router, "check", side_effect=AssertionError("audit is offline")):
+            with redirect_stderr(output), redirect_stdout(output):
+                telegram = self.send_telegram(command, chat_id=-100, chat_type="supergroup")
+                feishu = self.send_feishu(webhook, f"@_user_1 {command}", chat_type="group")
+        self.assertEqual(feishu["msg_type"], "interactive")
+        self.assertEqual(self.telegram_messages()[-1].get("parse_mode"), "Markdown")
+        for reply in (telegram, json.dumps(feishu["card"], ensure_ascii=False)):
+            self.assertIn("Grade F", reply)
+            self.assertIn("D1", reply)
+            self.assertNotIn("D4", reply)
+        self.assertEqual([method for method, _ in self.platforms.calls[start:]],
+                         ["getUpdates", "sendMessage", "feishuWebhook"])
+        for secret in ("opaque-audit-secret", "audit-bearer-secret", API_KEY):
+            self.assertNotIn(secret, repr(self.platforms.calls))
+            self.assertNotIn(secret, output.getvalue())
+            self.assert_key_off_disk(secret)
+        self.assertFalse(self.honest.auth)
+
+    def test_status_and_export_use_only_the_current_chat_and_sanitized_watch_data(self):
+        self.activate()
+        expiry = self.clock.now + 7200
+        feishu_owner = "feishu:oc_mock_dm"
+        self.store.activate(feishu_owner, expiry)
+        self.store.add_monitor(feishu_owner, "feishu-edge", self.liar_url, MODEL, API_KEY, 1, self.clock())
+        monitor = self.store.add_monitor(
+            "telegram:10", "edge_*", self.honest_url, MODEL, WATCH_KEY, 1, self.clock()
+        )
+        self.store.record_run(monitor, CheckResult("A+", ("PASS",)), self.clock(), 0, initial=True)
+        self.clock.step()
+        monitor, = self.store.claim_due(self.clock())
+        self.assertEqual(monitor.owner, "telegram:10")
+        self.store.record_run(monitor, CheckResult("F", ("FAIL",)), self.clock(), 1)
+        webhook = self.start_feishu()
+        with patch.object(self.router, "check", side_effect=AssertionError("summary is offline")):
+            status = self.send_telegram("/status")
+            self.assertEqual(self.telegram_messages()[-1].get("parse_mode"), "Markdown")
+            export = self.send_telegram("/export")
+            self.assertEqual(self.telegram_messages()[-1].get("parse_mode"), "Markdown")
+            other_chat = self.send_telegram("/status", chat_id=20)
+            feishu_status = self.send_feishu(webhook, "/status")
+            feishu_export = self.send_feishu(webhook, "/export")
+        self.assertIn(r"edge\_\*", status)
+        for phrase in ("Grade F", "FAIL", "50.0%", "Consecutive failures 1", "Last checked", "UTC", "Pro active"):
+            self.assertIn(phrase, status)
+        self.assertNotIn("feishu-edge", status)
+        self.assertNotIn("edge", other_chat)
+        exported = json.loads(export.split("```")[1].strip())
+        self.assertEqual(exported["monitors"][0]["label"], "edge_*")
+        self.assertEqual(exported["monitors"][0]["uptime_pct"], 50.0)
+        for card in (feishu_status, feishu_export):
+            self.assertEqual(card["msg_type"], "interactive")
+            self.assertIn("feishu-edge", card["content"])
+            self.assertNotIn("edge_*", card["content"])
+        for report in (status, export, other_chat, feishu_status["content"], feishu_export["content"]):
+            for value in (WATCH_KEY, API_KEY, self.honest_url, self.liar_url, MODEL):
+                self.assertNotIn(value, report)
+
+    def test_export_fits_telegram_with_ten_max_length_labels(self):
+        self.activate()
+        label = "`" * 80
+        for _ in range(10):
+            monitor = self.store.add_monitor(
+                "telegram:10", label, self.honest_url, MODEL, WATCH_KEY, 1, self.clock()
+            )
+            self.store.record_run(monitor, CheckResult("A+", ("PASS",)), self.clock(), 0, initial=True)
+        export = self.send_telegram("/export")
+        self.assertLessEqual(len(export.encode("utf-16-le")) // 2, 4096)
+        _, body, _ = export.split("```")
+        self.assertEqual([row["label"] for row in json.loads(body)["monitors"]], [label] * 10)
 
     def test_group_key_refusal_deletes_without_probing(self):
         for command in (

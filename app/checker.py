@@ -13,11 +13,14 @@ import statistics
 import subprocess
 import sys
 from dataclasses import dataclass
+from inspect import signature
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 
 PROBE_IDS = tuple(f"C{number}" for number in range(1, 9))
+PROTOCOL_PROBES = {"openai": PROBE_IDS, "anthropic": ("C9",), "gemini": ("C10",)}
+AUTH_HEADERS = {"openai": "Authorization", "anthropic": "x-api-key", "gemini": "x-goog-api-key"}
 GRADES = ("F", "E", "D", "C", "B", "A", "A+")
 STATUSES = frozenset({"PASS", "WARN", "FAIL", "SKIP", "ERROR"})
 NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
@@ -30,6 +33,10 @@ class UnsafeTarget(ValueError):
     """The relay address or URL is disallowed."""
 
 
+class ProtocolUnavailable(RuntimeError):
+    """The installed inferdiff does not support native protocol selection."""
+
+
 @dataclass(frozen=True)
 class CheckResult:
     grade: str
@@ -37,13 +44,29 @@ class CheckResult:
     p0_count: int = 0
     ttft_ms: float | None = None
     p1_probes: tuple[str, ...] = ()
+    probe_ids: tuple[str, ...] = PROBE_IDS
 
     @property
     def passed(self) -> bool:
         return self.grade != "F"
 
 
-FAILED_CHECK = CheckResult("F", ("ERROR",) * len(PROBE_IDS))
+def _failed_check(probe_ids: tuple[str, ...]) -> CheckResult:
+    return CheckResult("F", ("ERROR",) * len(probe_ids), probe_ids=probe_ids)
+
+
+FAILED_CHECK = _failed_check(PROBE_IDS)
+
+
+def _require_native_protocol() -> None:
+    try:
+        from inferdiff import run_doctor
+
+        if "protocol" in signature(run_doctor).parameters:
+            return
+    except (ImportError, TypeError, ValueError):
+        pass
+    raise ProtocolUnavailable
 
 
 def _allowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -144,19 +167,24 @@ class RelayChecker:
     def validate(self, url: str) -> None:
         _target(url, self.allow_private)
 
-    def __call__(self, url: str, model: str, api_key: str | None) -> CheckResult:
-        return self._run(((url, model, api_key),))[0]
+    def __call__(self, url: str, model: str, api_key: str | None, *, protocol: str = "openai") -> CheckResult:
+        if protocol not in PROTOCOL_PROBES:
+            raise ValueError("Unknown relay protocol")
+        if protocol != "openai":
+            _require_native_protocol()
+        return self._run(((url, model, api_key),), protocol=protocol)[0]
 
     def compare(self, left: RelayTarget, right: RelayTarget) -> tuple[CheckResult, CheckResult]:
         first, second = self._run((left, right))
         return first, second
 
-    def _run(self, relays: tuple[RelayTarget, ...]) -> tuple[CheckResult, ...]:
+    def _run(self, relays: tuple[RelayTarget, ...], *, protocol: str = "openai") -> tuple[CheckResult, ...]:
         for url, _, _ in relays:
             self.validate(url)
-        request = json.dumps([relays, self.allow_private, self.timeout]).encode("ascii")
-        failure = (FAILED_CHECK,) * len(relays)
-        # Do not inherit service secrets or inferdiff's OPENAI_API_KEY fallback.
+        probe_ids = PROTOCOL_PROBES[protocol]
+        request = json.dumps([relays, self.allow_private, self.timeout, protocol]).encode("ascii")
+        failure = (_failed_check(probe_ids),) * len(relays)
+        # Do not inherit service secrets or inferdiff's API key fallbacks.
         env_names = ("PATH", "SYSTEMROOT", "WINDIR", "PYTHONPATH", "SSL_CERT_FILE", "SSL_CERT_DIR")
         environment = {name: os.environ[name] for name in env_names if name in os.environ}
         try:
@@ -172,7 +200,7 @@ class RelayChecker:
             return failure
         if data is None:
             raise UnsafeTarget
-        return tuple(CheckResult(grade, tuple(probes), p0, ttft, tuple(p1))
+        return tuple(CheckResult(grade, tuple(probes), p0, ttft, tuple(p1), probe_ids)
                      for grade, probes, p0, ttft, p1 in data)
 
 
@@ -182,9 +210,10 @@ def _pin(url: str, allow_private: bool) -> PinnedTarget:
 
 
 def _doctor(url: str, model: str, api_key: str | None, allow_private: bool, timeout: float,
-            *, pinned: PinnedTarget | None = None) -> CheckResult:
+            *, pinned: PinnedTarget | None = None, protocol: str = "openai") -> CheckResult:
     from inferdiff import run_doctor
 
+    probe_ids = PROTOCOL_PROBES[protocol]
     origin, addresses = pinned if pinned is not None else _pin(url, allow_private)
     budget = _WireBudget(MAX_WIRE_BYTES)
 
@@ -203,17 +232,21 @@ def _doctor(url: str, model: str, api_key: str | None, allow_private: bool, time
     socket.create_connection = _connect_pinned(origin, addresses, budget)
     http.client.HTTPConnection.response_class = LimitedResponse
     try:
-        headers = {"Authorization": f"Bearer {api_key}"} if api_key is not None else None
-        report = run_doctor(base_url=url, model=model, headers=headers, profile="full", timeout=timeout)
+        # Supply raw keys as headers to avoid inferdiff interpreting them as environment references.
+        headers = None
+        if api_key is not None:
+            headers = {AUTH_HEADERS[protocol]: f"Bearer {api_key}" if protocol == "openai" else api_key}
+        options = {"protocol": protocol} if protocol != "openai" else {}
+        report = run_doctor(base_url=url, model=model, headers=headers, profile="full", timeout=timeout, **options)
     finally:
         socket.create_connection = create_connection
         http.client.HTTPConnection.response_class = response_class
 
     if not budget.remaining:
-        return FAILED_CHECK
+        return _failed_check(probe_ids)
 
     probes = {probe.probe_id: probe for probe in report.results}
-    statuses = tuple(probes[pid].status if pid in probes else "SKIP" for pid in PROBE_IDS)
+    statuses = tuple(probes[pid].status if pid in probes else "SKIP" for pid in probe_ids)
     ttfts = []
     for probe in report.results:
         for trace in probe.traces:
@@ -222,13 +255,13 @@ def _doctor(url: str, model: str, api_key: str | None, allow_private: bool, time
                 ttfts.append(ttft)
     grade = report.grade if report.grade in GRADES else "F"
     statuses = tuple(status if status in STATUSES else "ERROR" for status in statuses)
-    p1 = tuple(pid for pid in PROBE_IDS if pid in probes
+    p1 = tuple(pid for pid in probe_ids if pid in probes
                and probes[pid].status == "WARN" and probes[pid].severity == "P1")
-    return CheckResult(grade, statuses, report.p0_count, statistics.median(ttfts) if ttfts else None, p1)
+    return CheckResult(grade, statuses, report.p0_count, statistics.median(ttfts) if ttfts else None, p1, probe_ids)
 
 
 def _worker() -> None:
-    relays, allow_private, timeout = json.load(sys.stdin.buffer)
+    relays, allow_private, timeout, protocol = json.load(sys.stdin.buffer)
     targets = []
     try:
         # Resolve all targets before sending any probe. Each relay keeps its own DNS and wire budget.
@@ -243,10 +276,10 @@ def _worker() -> None:
 
     reports = []
     for relay, target in zip(relays, targets):
-        result = FAILED_CHECK
+        result = _failed_check(PROTOCOL_PROBES[protocol])
         if target is not None:
             try:
-                result = _doctor(*relay, allow_private, timeout, pinned=target)
+                result = _doctor(*relay, allow_private, timeout, pinned=target, protocol=protocol)
             except Exception:
                 # Upstream exceptions can contain credentials, response fragments, or request data.
                 pass

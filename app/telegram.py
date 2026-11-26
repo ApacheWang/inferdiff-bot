@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from .commands import Comparison, Incoming, Reply
+from .commands import Comparison, Incoming, Reply, Report
 
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,9 @@ class TelegramClient:
         body = {"chat_id": int(chat_id), "link_preview_options": {"is_disabled": True}}
         if isinstance(text, Comparison):
             body.update(text=_markdown(text), parse_mode="Markdown")
+        elif isinstance(text, Report):
+            content = f"```\n{text.body}\n```" if text.code else re.sub(r"([_*`\[])", r"\\\1", text.body)
+            body.update(text=f"*{text.title}*\n{content}", parse_mode="Markdown")
         else:
             body["text"] = text
         self._call("sendMessage", body)
