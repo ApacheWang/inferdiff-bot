@@ -1,0 +1,262 @@
+"""Command dispatch and localized bot replies."""
+
+from __future__ import annotations
+
+import re
+import shlex
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from urllib.parse import unquote
+
+from .checker import PROBE_IDS, CheckResult, RelayChecker, UnsafeTarget
+from .crypto import verify_pro_code
+from .storage import MONITOR_QUOTA, NoLicense, QuotaExceeded, Store
+
+
+DEFAULT_INTERVAL_MIN = 15
+KEY_PATTERN = re.compile(
+    r"\b(?:bearer\s+\S+|(?:x[-_]?)?api[-_]?key\s*[:=]|"
+    r"(?:sk-|rk-|AIza|AKIA|ghp_|github_pat_|xox[baprs]-|IDPRO-|INFER-PRO-)\S+)",
+    re.IGNORECASE,
+)
+
+HELP = {
+    "en": (
+        "inferdiff relay checks\n"
+        "/check <base_url> <model> [api_key]\n"
+        "/activate <pro_code> · Enable Watchdog\n"
+        "/watch <label> <base_url> <model> <api_key> [interval_min]\n"
+        "/monitors · List monitors\n/unwatch <id> · Remove a monitor\n"
+        "/status · Plan and monitor count\n/lang zh|en\n\n"
+        "Send keys only in a DM. /check keys are never saved. "
+        "Watchdog keys are encrypted at rest. Each chat manages its own monitors."
+    ),
+    "zh": (
+        "inferdiff 中转检测\n"
+        "/check <base_url> <model> [api_key] · 即时检测\n"
+        "/activate <pro_code> · 激活定时监控\n"
+        "/watch <label> <base_url> <model> <api_key> [interval_min] · 添加监控\n"
+        "/monitors · 查看监控\n/unwatch <id> · 删除监控\n"
+        "/status · 套餐与监控数量\n/lang zh|en · 切换语言\n\n"
+        "请仅在私聊中发送密钥。/check 不保存密钥，定时监控的密钥加密存储。每个会话独立管理监控。"
+    ),
+}
+
+
+def localized(lang: str, en: str, zh: str) -> str:
+    return zh if lang == "zh" else en
+
+
+@dataclass
+class Incoming:
+    owner: str
+    text: str = field(repr=False)
+    is_private: bool = True
+    delete: Callable[[], None] | None = field(default=None, repr=False)
+
+
+def _contains_secret(command: str, args: list[str], text: str) -> bool:
+    if command in {"watch", "activate"} or (command == "check" and len(args) >= 3):
+        return True
+    if KEY_PATTERN.search(unquote(text)):
+        return True
+    return command == "check" and bool(args) and any(char in args[0] for char in "@?#")
+
+
+def _discard_source(message: Incoming) -> None:
+    if message.delete is not None:
+        try:
+            message.delete()
+        except Exception:
+            # Telegram may lack permission to delete a group message.
+            pass
+
+
+def _valid_metadata(value: str, max_length: int) -> bool:
+    return bool(value.strip()) and len(value) <= max_length and value.isprintable()
+
+
+def _valid_key(value: str | None) -> bool:
+    return value is None or (0 < len(value) <= 4096 and value.isascii()
+                             and all(32 < ord(char) < 127 for char in value))
+
+
+def _repeats_key(key: str | None, *values: str) -> bool:
+    return key is not None and any(key in unquote(value) for value in values)
+
+
+def _expiry_text(expiry: int) -> str:
+    try:
+        return datetime.fromtimestamp(expiry, UTC).strftime("%Y-%m-%d %H:%M UTC")
+    except (ValueError, OSError, OverflowError):
+        return str(expiry) + " UTC (Unix)"
+
+
+def format_card(result: CheckResult, lang: str) -> str:
+    status_names = {"PASS": "通过", "WARN": "警告", "FAIL": "失败", "SKIP": "跳过", "ERROR": "错误"}
+    lines = [localized(lang, f"Grade {result.grade}", f"评级 {result.grade}")]
+    for offset in (0, 4):
+        lines.append(" · ".join(
+            f"{pid} {localized(lang, status, status_names[status])}"
+            for pid, status in zip(PROBE_IDS[offset:offset + 4], result.probes[offset:offset + 4])
+        ))
+    ttft = f"{result.ttft_ms:.1f} ms" if result.ttft_ms is not None else "—"
+    lines.append(localized(lang, f"TTFT (median) {ttft}", f"TTFT（中位数）{ttft}"))
+    if result.p0_count:
+        failed = ", ".join(pid for pid, status in zip(PROBE_IDS, result.probes) if status == "FAIL")
+        lines.append(localized(lang, f"🚨 {result.p0_count} P0 breaches · {failed}",
+                               f"🚨 {result.p0_count} 项 P0 协议故障 · {failed}"))
+    else:
+        lines.append(localized(lang, "0 P0 breaches", "0 项 P0 协议故障"))
+    return "\n".join(lines)
+
+
+class Router:
+    def __init__(self, store: Store, check: RelayChecker, secret: bytes,
+                 clock: Callable[[], float] = time.time):
+        self.store = store
+        self.check = check
+        self.secret = secret
+        self.clock = clock
+
+    def dispatch(self, message: Incoming) -> str:
+        text, message.text = message.text.strip(), ""
+        if not text.startswith("/"):
+            return ""
+        command_token, *rough_args = text.split(None, 4)
+        command = command_token[1:].partition("@")[0].lower()
+        try:
+            args = shlex.split(text)[1:]
+        except ValueError:
+            args = None
+        secret_input = _contains_secret(command, rough_args if args is None else args, text)
+        if secret_input:
+            _discard_source(message)
+        lang = self.store.get_lang(message.owner)
+        direct = localized(lang, "Send API keys and Watchdog commands in a DM.",
+                           "请在私聊中发送 API 密钥和监控命令。")
+        if not message.is_private and secret_input:
+            return direct
+        if args is None:
+            return localized(lang, "Invalid command syntax. See /help.", "命令格式有误，请查看 /help。")
+        if command in {"start", "help"}:
+            return HELP[lang]
+        if command == "lang":
+            if len(args) == 1 and args[0] in HELP:
+                self.store.set_lang(message.owner, args[0])
+                return localized(args[0], "Language set to English.", "已切换为中文。")
+            return "/lang zh|en"
+        if command == "check":
+            return self._check(args, lang)
+        if command == "activate":
+            return self._activate(message.owner, args, lang)
+        if command == "watch":
+            return self._watch(message.owner, args, lang)
+        if command == "monitors":
+            return self._monitors(message.owner, lang) if message.is_private else direct
+        if command == "unwatch":
+            return self._unwatch(message.owner, args, lang) if message.is_private else direct
+        if command == "status":
+            return self._status(message.owner, lang) if message.is_private else direct
+        return localized(lang, "Unknown command. See /help.", "未知命令，请查看 /help。")
+
+    def _check(self, args: list[str], lang: str) -> str:
+        if len(args) not in (2, 3):
+            return "/check <base_url> <model> [api_key]"
+        url, model, *keys = args
+        key = keys[0] if keys else None
+        if not _valid_metadata(model, 128) or not _valid_key(key) or _repeats_key(key, url, model):
+            return self._invalid_fields(lang)
+        try:
+            return format_card(self.check(url, model, key), lang)
+        except UnsafeTarget:
+            return self._unsafe(lang)
+
+    def _activate(self, owner: str, args: list[str], lang: str) -> str:
+        if len(args) != 1:
+            return "/activate <pro_code>"
+        try:
+            expiry = verify_pro_code(args[0], self.secret, now=int(self.clock()))
+        except ValueError:
+            return localized(lang, "Invalid or expired Pro code.", "Pro 激活码无效或已过期。")
+        expiry = _expiry_text(self.store.activate(owner, expiry))
+        return localized(lang, f"Pro active until {expiry}.", f"Pro 已激活，有效期至 {expiry}。")
+
+    def _watch(self, owner: str, args: list[str], lang: str) -> str:
+        usage = "/watch <label> <base_url> <model> <api_key> [interval_min]"
+        if len(args) not in (4, 5):
+            return usage
+        now = self.clock()
+        no_license = localized(lang, "Pro required. Use /activate <pro_code>.",
+                               "此功能需要 Pro。请使用 /activate <pro_code>。")
+        if (self.store.license_expiry(owner) or 0) <= now:
+            return no_license
+        label, url, model, key = args[:4]
+        if not _valid_metadata(label, 80) or not _valid_metadata(model, 128) or not _valid_key(key):
+            return self._invalid_fields(lang)
+        if _repeats_key(key, label, url, model) or any(KEY_PATTERN.search(unquote(value)) for value in (label, url, model)):
+            return self._invalid_fields(lang)
+        interval = DEFAULT_INTERVAL_MIN
+        if len(args) == 5:
+            if not re.fullmatch(r"[0-9]{1,4}", args[4]) or not 1 <= int(args[4]) <= 1440:
+                return localized(lang, "Interval must be 1–1440 minutes.", "间隔须为 1–1440 分钟。")
+            interval = int(args[4])
+        try:
+            self.check.validate(url)
+            monitor = self.store.add_monitor(owner, label, url, model, key, interval, now)
+        except UnsafeTarget:
+            return self._unsafe(lang)
+        except NoLicense:
+            return no_license
+        except QuotaExceeded:
+            return localized(lang, f"Monitor limit reached ({MONITOR_QUOTA} per chat).",
+                             f"监控数量已达上限（每会话 {MONITOR_QUOTA} 个）。")
+        try:
+            result = self.check(url, model, key)
+        except UnsafeTarget:
+            self.store.remove_monitor(owner, monitor.id)
+            return self._unsafe(lang)
+        self.store.record_run(monitor, result, self.clock(), 0, initial=True)
+        added = localized(lang, f"Monitor #{monitor.id} added · every {interval} min",
+                          f"已添加监控 #{monitor.id} · 每 {interval} 分钟")
+        return f"{added}\n{format_card(result, lang)}"
+
+    def _monitors(self, owner: str, lang: str) -> str:
+        monitors = self.store.list_monitors(owner)
+        if not monitors:
+            return localized(lang, "No monitors in this chat.", "此会话暂无监控。")
+        unit = localized(lang, " min", " 分钟")
+        return "\n".join(
+            f"#{monitor.id} {monitor.label} · {monitor.interval_min}{unit} · {monitor.last_grade or '—'}"
+            for monitor in monitors
+        )
+
+    def _unwatch(self, owner: str, args: list[str], lang: str) -> str:
+        if len(args) != 1 or not re.fullmatch(r"[0-9]{1,19}", args[0]) or int(args[0]) >= 2**63:
+            return "/unwatch <id>"
+        if self.store.remove_monitor(owner, int(args[0])):
+            return localized(lang, "Monitor removed.", "已删除监控。")
+        return localized(lang, "Monitor not found in this chat.", "此会话中未找到该监控。")
+
+    def _status(self, owner: str, lang: str) -> str:
+        expiry = self.store.license_expiry(owner)
+        count = len(self.store.list_monitors(owner))
+        if expiry is not None and expiry > self.clock():
+            plan = localized(lang, f"Pro active until {_expiry_text(expiry)}", f"Pro 有效期至 {_expiry_text(expiry)}")
+        elif expiry is not None:
+            plan = localized(lang, "Pro expired · Watchdog paused", "Pro 已过期 · 定时监控已暂停")
+        else:
+            plan = localized(lang, "Free plan · Watchdog requires Pro", "免费套餐 · 定时监控需要 Pro")
+        return f"{plan}\n" + localized(lang, f"Monitors {count}/{MONITOR_QUOTA}", f"监控 {count}/{MONITOR_QUOTA}")
+
+    @staticmethod
+    def _invalid_fields(lang: str) -> str:
+        return localized(lang, "Invalid label, model, or API key. Put the key only in the API-key field.",
+                         "标签、模型或 API 密钥格式有误。请仅在密钥参数中填写密钥。")
+
+    @staticmethod
+    def _unsafe(lang: str) -> str:
+        return localized(lang, "Blocked relay URL. Use a public HTTP(S) URL without embedded credentials, query, or fragment.",
+                         "中转地址已被拦截。请使用不含内嵌凭据、查询参数或片段的公网 HTTP(S) 地址。")
