@@ -10,12 +10,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from urllib.parse import unquote
 
-from .checker import PROBE_IDS, CheckResult, RelayChecker, UnsafeTarget
+from .checker import GRADES, PROBE_IDS, CheckResult, RelayChecker, RelayTarget, UnsafeTarget
 from .crypto import verify_pro_code
 from .storage import MONITOR_QUOTA, NoLicense, QuotaExceeded, Store
 
 
 DEFAULT_INTERVAL_MIN = 15
+COMPARE_USAGE = "/compare <urlA> <modelA> [keyA] | <urlB> <modelB> [keyB]"
 KEY_PATTERN = re.compile(
     r"\b(?:bearer\s+\S+|(?:x[-_]?)?api[-_]?key\s*[:=]|"
     r"(?:sk-|rk-|AIza|AKIA|ghp_|github_pat_|xox[baprs]-|IDPRO-|INFER-PRO-)\S+)",
@@ -26,21 +27,23 @@ HELP = {
     "en": (
         "inferdiff relay checks\n"
         "/check <base_url> <model> [api_key]\n"
-        "/activate <pro_code> · Enable Watchdog\n"
+        f"{COMPARE_USAGE} · Compare two relays. Omit keys in groups.\n"
+        "/activate <pro_code> or /redeem <pro_code> · Enable Watchdog\n"
         "/watch <label> <base_url> <model> <api_key> [interval_min]\n"
         "/monitors · List monitors\n/unwatch <id> · Remove a monitor\n"
         "/status · Plan and monitor count\n/lang zh|en\n\n"
-        "Send keys only in a DM. /check keys are never saved. "
+        "Send keys only in a DM. /check and /compare keys are never saved. "
         "Watchdog keys are encrypted at rest. Each chat manages its own monitors."
     ),
     "zh": (
         "inferdiff 中转检测\n"
         "/check <base_url> <model> [api_key] · 即时检测\n"
-        "/activate <pro_code> · 激活定时监控\n"
+        f"{COMPARE_USAGE} · 对比两个中转，群聊请省略密钥\n"
+        "/activate <pro_code> 或 /redeem <pro_code> · 激活定时监控\n"
         "/watch <label> <base_url> <model> <api_key> [interval_min] · 添加监控\n"
         "/monitors · 查看监控\n/unwatch <id> · 删除监控\n"
         "/status · 套餐与监控数量\n/lang zh|en · 切换语言\n\n"
-        "请仅在私聊中发送密钥。/check 不保存密钥，定时监控的密钥加密存储。每个会话独立管理监控。"
+        "请仅在私聊中发送密钥。/check 和 /compare 不保存密钥，定时监控的密钥加密存储。每个会话独立管理监控。"
     ),
 }
 
@@ -57,11 +60,66 @@ class Incoming:
     delete: Callable[[], None] | None = field(default=None, repr=False)
 
 
+@dataclass(frozen=True)
+class Comparison:
+    left: CheckResult
+    right: CheckResult
+    lang: str
+
+    @staticmethod
+    def _rank(result: CheckResult) -> tuple[int, int, int, int]:
+        return (GRADES.index(result.grade), result.probes.count("PASS"),
+                -result.p0_count, -len(result.p1_probes))
+
+    def verdict(self) -> str:
+        left, right = self._rank(self.left), self._rank(self.right)
+        winner = "A" if left > right else "B" if right > left else "Tie"
+        winner_zh = "平局" if winner == "Tie" else winner
+        return localized(self.lang, f"Winner: {winner}", f"胜出：{winner_zh}")
+
+    def columns(self) -> tuple[list[str], list[str]]:
+        return self._column("A", self.left), self._column("B", self.right)
+
+    def _column(self, side: str, result: CheckResult) -> list[str]:
+        count = f"{result.probes.count('PASS')}/{len(PROBE_IDS)}"
+        ttft = f"{result.ttft_ms:.1f} ms" if result.ttft_ms is not None else "—"
+        p0 = ", ".join(pid for pid, status in zip(PROBE_IDS, result.probes) if status == "FAIL")
+        return [
+            localized(self.lang, f"Relay {side}", f"中转 {side}"),
+            localized(self.lang, f"Grade {result.grade}", f"评级 {result.grade}"),
+            localized(self.lang, f"Passed {count}", f"通过 {count}"),
+            localized(self.lang, f"Effective TTFT {ttft}", f"有效 TTFT {ttft}"),
+            f"P0 {p0 or '—'}",
+            f"P1 {', '.join(result.p1_probes) or '—'}",
+        ]
+
+    def cta(self) -> str:
+        return localized(self.lang, "Monitor both 24/7 with `/watch` + `/redeem IDPRO-...` in a DM.",
+                         "在私聊中使用 `/watch` 和 `/redeem IDPRO-...` 全天候监控两个中转。")
+
+
+Reply = str | Comparison
+
+
+def _compare_sides(args: list[str]) -> tuple[list[str], list[str]] | None:
+    if args.count("|") != 1:
+        return None
+    split = args.index("|")
+    return args[:split], args[split + 1:]
+
+
 def _contains_secret(command: str, args: list[str], text: str) -> bool:
-    if command in {"watch", "activate"} or (command == "check" and len(args) >= 3):
+    if command in {"watch", "activate", "redeem"} or (command == "check" and len(args) >= 3):
         return True
     if KEY_PATTERN.search(unquote(text)):
         return True
+    if command == "compare":
+        sides = _compare_sides(args)
+        if sides is None:
+            return len(args) > 4
+        return any(len(side) > 2 or (side and any(char in side[0] for char in "@?#")) for side in sides) or any(
+            KEY_PATTERN.search(unquote(arg)) for arg in args
+        )
     return command == "check" and bool(args) and any(char in args[0] for char in "@?#")
 
 
@@ -84,7 +142,7 @@ def _valid_key(value: str | None) -> bool:
 
 
 def _repeats_key(key: str | None, *values: str) -> bool:
-    return key is not None and any(key in unquote(value) for value in values)
+    return key is not None and any(key in value or key in unquote(value) for value in values)
 
 
 def _expiry_text(expiry: int) -> str:
@@ -121,17 +179,17 @@ class Router:
         self.secret = secret
         self.clock = clock
 
-    def dispatch(self, message: Incoming) -> str:
+    def dispatch(self, message: Incoming) -> Reply:
         text, message.text = message.text.strip(), ""
         if not text.startswith("/"):
             return ""
-        command_token, *rough_args = text.split(None, 4)
+        command_token = text.split(maxsplit=1)[0]
         command = command_token[1:].partition("@")[0].lower()
         try:
             args = shlex.split(text)[1:]
         except ValueError:
             args = None
-        secret_input = _contains_secret(command, rough_args if args is None else args, text)
+        secret_input = _contains_secret(command, text.split()[1:] if args is None else args, text)
         if secret_input:
             _discard_source(message)
         lang = self.store.get_lang(message.owner)
@@ -150,7 +208,9 @@ class Router:
             return "/lang zh|en"
         if command == "check":
             return self._check(args, lang)
-        if command == "activate":
+        if command == "compare":
+            return self._compare(args, lang)
+        if command in {"activate", "redeem"}:
             return self._activate(message.owner, args, lang)
         if command == "watch":
             return self._watch(message.owner, args, lang)
@@ -173,6 +233,25 @@ class Router:
             return format_card(self.check(url, model, key), lang)
         except UnsafeTarget:
             return self._unsafe(lang)
+
+    def _compare(self, args: list[str], lang: str) -> Reply:
+        sides = _compare_sides(args)
+        if sides is None or any(len(side) not in (2, 3) for side in sides):
+            return COMPARE_USAGE
+        relays: list[RelayTarget] = []
+        metadata = [value for side in sides for value in side[:2]]
+        for url, model, *keys in sides:
+            key = keys[0] if keys else None
+            if not _valid_metadata(model, 128) or not _valid_key(key) or _repeats_key(key, *metadata):
+                return self._invalid_fields(lang)
+            relays.append((url, model, key))
+        if any(KEY_PATTERN.search(unquote(value)) for value in metadata):
+            return self._invalid_fields(lang)
+        try:
+            left, right = self.check.compare(*relays)
+        except UnsafeTarget:
+            return self._unsafe(lang)
+        return Comparison(left, right, lang)
 
     def _activate(self, owner: str, args: list[str], lang: str) -> str:
         if len(args) != 1:

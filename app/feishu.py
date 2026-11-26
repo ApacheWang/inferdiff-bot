@@ -10,12 +10,10 @@ from collections.abc import Callable
 from hmac import compare_digest, digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import BoundedSemaphore, Lock
-from typing import TYPE_CHECKING
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-if TYPE_CHECKING:
-    from .commands import Incoming
+from .commands import Comparison, Incoming, Reply
 
 
 logger = logging.getLogger(__name__)
@@ -32,6 +30,21 @@ class FeishuError(RuntimeError):
 class _NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _comparison_card(comparison: Comparison) -> dict:
+    columns = [
+        {"tag": "column", "width": "weighted", "weight": 1,
+         "elements": [{"tag": "markdown", "content": "\n".join([f"**{title}**", *lines])}]}
+        for title, *lines in comparison.columns()
+    ]
+    return {
+        "header": {"title": {"tag": "plain_text", "content": comparison.verdict()}},
+        "elements": [
+            {"tag": "column_set", "flex_mode": "bisect", "columns": columns},
+            {"tag": "markdown", "content": comparison.cta()},
+        ],
+    }
 
 
 class FeishuClient:
@@ -101,8 +114,7 @@ class FeishuClient:
             self._token_expiry = now + max(0, expires - 60)
             return token
 
-    def _send_webhook(self, text: str) -> None:
-        body = {"msg_type": "text", "content": {"text": text}}
+    def _send_webhook(self, body: dict) -> None:
         if self._webhook_secret:
             timestamp = str(int(time.time()))
             key = f"{timestamp}\n{self._webhook_secret}".encode()
@@ -110,19 +122,23 @@ class FeishuClient:
             body.update(timestamp=timestamp, sign=signature)
         self._post(self._webhook_url, body)
 
-    def send(self, owner: str, text: str) -> None:
+    def send(self, owner: str, text: Reply) -> None:
         service, _, chat_id = owner.partition(":")
         is_group = chat_id.startswith("group:")
         chat_id = chat_id.removeprefix("group:")
         if service != "feishu" or not _CHAT_ID.fullmatch(chat_id):
             raise ValueError("Invalid Feishu chat owner")
+        if isinstance(text, Comparison):
+            msg_type, content_name, content = "interactive", "card", _comparison_card(text)
+        else:
+            msg_type, content_name, content = "text", "content", {"text": text}
         if is_group and self._webhook_url and chat_id == self._webhook_chat_id:
-            self._send_webhook(text)
+            self._send_webhook({"msg_type": msg_type, content_name: content})
             return
         self._post(
             f"{self._api}/open-apis/im/v1/messages?receive_id_type=chat_id",
-            {"receive_id": chat_id, "msg_type": "text",
-             "content": json.dumps({"text": text}, ensure_ascii=False)},
+            {"receive_id": chat_id, "msg_type": msg_type,
+             "content": json.dumps(content, ensure_ascii=False)},
             token=self._access_token(),
         )
 
@@ -136,7 +152,7 @@ def make_server(
     host: str,
     port: int,
     verification_token: str,
-    route: "Callable[[Incoming], str]",
+    route: Callable[[Incoming], Reply],
     client: FeishuClient,
 ) -> ThreadingHTTPServer:
     if not verification_token:
@@ -165,7 +181,7 @@ def make_server(
             self.end_headers()
             self.wfile.write(raw)
 
-        def _dispatch(self, incoming: "Incoming", event_id: str) -> None:
+        def _dispatch(self, incoming: Incoming, event_id: str) -> None:
             if not pending.acquire(blocking=False):
                 self._respond(503, {})
                 return
@@ -265,8 +281,6 @@ def make_server(
             if not text.startswith("/"):
                 self._respond(200, {})
                 return
-            from .commands import Incoming
-
             is_private = chat_type == "p2p"
             owner = f"feishu:{chat_id}" if is_private else f"feishu:group:{chat_id}"
             event_id = message.get("message_id") or header.get("event_id")

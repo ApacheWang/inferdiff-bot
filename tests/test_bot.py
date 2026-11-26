@@ -77,6 +77,8 @@ class FakeRelay(Handler):
             deltas = [{"content": "1 2 3 ... 96"}]
             finish = "length"
             completion_tokens = request["max_tokens"]
+            if getattr(self.server, "clips_budget", False):
+                completion_tokens //= 2
         elif "Reply OK." in prompt:
             deltas = [{"content": "OK"}]
             prompt_tokens = 420 if request.get("tools") else 12
@@ -173,6 +175,10 @@ class FakePlatforms(Handler):
             self.server.calls.append(("feishuSend", args))
             self.server.feishu_sent.set()
             self.send_json({"code": 0, "data": {"message_id": "om_reply"}})
+        elif path == "/group-webhook":
+            self.server.calls.append(("feishuWebhook", args))
+            self.server.feishu_sent.set()
+            self.send_json({"code": 0})
         else:
             self.send_json({}, 404)
 
@@ -186,6 +192,13 @@ def start_server(test, server):
     test.addCleanup(server.server_close)
     test.addCleanup(server.shutdown)
     return f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def post_json(url, payload):
+    request = Request(url, data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=10) as response:
+        return json.load(response)
 
 
 class Clock:
@@ -239,6 +252,42 @@ class BotTest(unittest.TestCase):
     def telegram_messages(self):
         return [body for method, body in self.platforms.calls if method == "sendMessage"]
 
+    def start_feishu(self, router=None, *, custom_group=False):
+        client = FeishuClient(
+            "mock-feishu-app", "mock-feishu-secret", api_base=self.api_base,
+            webhook_url=f"{self.api_base}/group-webhook" if custom_group else "",
+            webhook_chat_id="oc_mock_group" if custom_group else "",
+        )
+        server = make_server("127.0.0.1", 0, VERIFY_TOKEN, (router or self.router).dispatch, client)
+        return start_server(self, server) + "/feishu"
+
+    def send_feishu(self, webhook, text, *, chat_type="p2p"):
+        event_id = f"event-test-{self.next_update}"
+        self.next_update += 1
+        chat_id = "oc_mock_dm" if chat_type == "p2p" else "oc_mock_group"
+        payload = {
+            "schema": "2.0",
+            "header": {"event_id": event_id, "event_type": "im.message.receive_v1", "token": VERIFY_TOKEN},
+            "event": {
+                "sender": {"sender_id": {"open_id": "ou_mock_sender"}, "sender_type": "user"},
+                "message": {
+                    "message_id": f"om_{event_id}", "chat_id": chat_id, "chat_type": chat_type,
+                    "message_type": "text", "content": json.dumps({"text": text}),
+                },
+            },
+        }
+        start = len(self.platforms.calls)
+        self.platforms.feishu_sent.clear()
+        self.assertEqual(post_json(webhook, payload), {})
+        self.assertTrue(self.platforms.feishu_sent.wait(10), "Feishu reply did not arrive")
+        sent = [(method, body) for method, body in self.platforms.calls[start:]
+                if method in ("feishuSend", "feishuWebhook")]
+        self.assertEqual(len(sent), 1)
+        method, body = sent[0]
+        if method == "feishuSend":
+            self.assertEqual(body["receive_id"], chat_id)
+        return body
+
     def assert_key_off_disk(self, key, *, encrypted=False):
         files = list(self.db.parent.glob(self.db.name + "*"))
         self.assertIn(self.db, files)
@@ -271,11 +320,13 @@ class BotTest(unittest.TestCase):
 
     def test_start_and_language(self):
         welcome = self.send_telegram("/start")
-        for command in ("/check", "/activate", "/watch", "/monitors", "/unwatch", "/status", "/lang"):
+        for command in ("/check", "/compare", "/activate", "/watch", "/monitors", "/unwatch", "/status", "/lang"):
             self.assertIn(command, welcome)
         self.assertRegex(welcome.lower(), r"private|dm")
         self.send_telegram("/lang zh")
-        self.assertRegex(self.send_telegram("/help"), "[\u4e00-\u9fff]")
+        help_zh = self.send_telegram("/help")
+        self.assertRegex(help_zh, "[\u4e00-\u9fff]")
+        self.assertIn("/compare", help_zh)
         self.assertNotRegex(self.send_telegram("/help", chat_id=20), "[\u4e00-\u9fff]")
         self.send_telegram("/lang en")
         self.assertEqual(self.send_telegram("/start"), welcome)
@@ -316,6 +367,119 @@ class BotTest(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn:
             for table in ("monitors", "runs"):
                 self.assertEqual(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+
+    def test_compare_telegram_and_feishu_report_honest_winner_without_leaking_keys(self):
+        self.liar.clips_budget = True
+        command = f'/compare {self.honest_url} "{MODEL} custom" {API_KEY} | {self.liar_url} {MODEL} {WATCH_KEY}'
+        webhook = self.start_feishu()
+        output = io.StringIO()
+        with redirect_stderr(output), redirect_stdout(output):
+            text = self.send_telegram(command)
+            sent = self.send_feishu(webhook, command)
+
+        self.assertEqual(self.telegram_messages()[-1].get("parse_mode"), "Markdown")
+        self.assertEqual(sent["msg_type"], "interactive")
+        card = json.loads(sent["content"])
+        elements = card.get("elements", card.get("body", {}).get("elements", []))
+        columns, = (element["columns"] for element in elements if element["tag"] == "column_set")
+        self.assertEqual(len(columns), 2)
+        self.assertIn("A+", json.dumps(columns[0]))
+        self.assertRegex(json.dumps(columns[1]), r"Grade[^\w]+F\b")
+        card_text = json.dumps(card, ensure_ascii=False)
+        for report in (text, card_text):
+            for field in ("Winner: A", "Relay A", "Relay B", "A+", "Passed", "Effective TTFT", "P0", "P1",
+                          "/watch", "/redeem", "IDPRO-..."):
+                self.assertIn(field, report)
+            self.assertIn("8/8", report)
+            self.assertIn("6/8", report)
+            self.assertRegex(report, r"P0[^\w\n]*C1\b")
+            self.assertRegex(report, r"P1[^\w\n]*C3\b")
+            self.assertRegex(report, r"\d+(?:\.\d+)?\s*ms\b")
+            self.assertNotIn(self.honest_url, report)
+            self.assertNotIn(self.liar_url, report)
+            self.assertNotIn(MODEL, report)
+        self.assertEqual(set(self.honest.auth), {f"Bearer {API_KEY}"})
+        self.assertEqual(set(self.liar.auth), {f"Bearer {WATCH_KEY}"})
+        self.assertEqual(sum(method == "deleteMessage" for method, _ in self.platforms.calls), 1)
+        for key in (API_KEY, WATCH_KEY):
+            self.assertNotIn(key, text)
+            self.assertNotIn(key, sent["content"])
+            self.assertNotIn(key, output.getvalue())
+            self.assertNotIn(key, repr(self.platforms.calls))
+            self.assert_key_off_disk(key)
+        with closing(sqlite3.connect(self.db)) as conn:
+            for table in ("monitors", "runs"):
+                self.assertEqual(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+
+    def test_compare_rejects_private_url_in_either_position(self):
+        restricted = Router(self.store, RelayChecker(allow_private=False), SECRET, clock=self.clock)
+        webhook = self.start_feishu(restricted)
+        public = "https://mock-relay.invalid/v1"
+        for left, right in ((self.honest_url, public), (public, self.liar_url), (public, "http://10.1.2.3/v1")):
+            with self.subTest(left=left, right=right):
+                command = f"/compare {left} {MODEL} | {right} {MODEL}"
+                telegram = self.send_telegram(command, router=restricted)
+                feishu = self.send_feishu(webhook, command)
+                self.assertEqual(feishu["msg_type"], "text")
+                for reply in (telegram, json.loads(feishu["content"])["text"]):
+                    self.assertIn("Blocked relay URL", reply)
+                    self.assertNotIn("Winner", reply)
+        self.assertFalse(self.honest.auth)
+        self.assertFalse(self.liar.auth)
+
+    def test_compare_rejects_literal_key_in_other_relay_metadata(self):
+        key = "opaque%2Fcredential"
+        for field, other in (("url", f"{self.liar_url}/{key} {MODEL}"), ("model", f"{self.liar_url} {key}")):
+            with self.subTest(field=field):
+                reply = self.send_telegram(f"/compare {self.honest_url} {MODEL} {key} | {other}")
+                self.assertIn("API-key field", reply)
+                self.assertNotIn(key, reply)
+        self.assertEqual(len(self.honest.auth) + len(self.liar.auth), 0)
+        self.assert_key_off_disk(key)
+
+    def test_compare_group_refuses_key_on_either_side(self):
+        webhook = self.start_feishu()
+        # Arbitrary bearer tokens need the same protection as recognizable sk- keys.
+        token = "unprefixed-compare-token"
+        for left, right in ((f" {token}", ""), ("", f" {token}")):
+            with self.subTest(left_key=bool(left)):
+                command = f"/compare {self.honest_url} {MODEL}{left} | {self.liar_url} {MODEL}{right}"
+                start = len(self.platforms.calls)
+                telegram = self.send_telegram(command, chat_id=-100, chat_type="supergroup")
+                methods = [method for method, _ in self.platforms.calls[start:]]
+                self.assertEqual(methods, ["getUpdates", "deleteMessage", "sendMessage"])
+                feishu = self.send_feishu(webhook, command, chat_type="group")
+                self.assertEqual(feishu["msg_type"], "text")
+                for reply in (telegram, json.loads(feishu["content"])["text"]):
+                    self.assertRegex(reply.lower(), r"private|dm")
+        self.assertFalse(self.honest.auth)
+        self.assertFalse(self.liar.auth)
+        self.assertNotIn(token, repr(self.platforms.calls))
+
+    def test_compare_keyless_groups_can_report_b_winner_and_tie(self):
+        webhook = self.start_feishu(custom_group=True)
+        with patch.dict("os.environ", {"OPENAI_API_KEY": API_KEY}):
+            reverse = f"/compare {self.liar_url} {MODEL} | {self.honest_url} {MODEL}"
+            text = self.send_telegram(reverse, chat_id=-100, chat_type="supergroup")
+            equal = f"@_user_1 /compare {self.honest_url} {MODEL} | {self.honest_url} {MODEL}"
+            sent = self.send_feishu(webhook, equal, chat_type="group")
+        self.assertIn("Winner: B", text)
+        self.assertEqual(sent["msg_type"], "interactive")
+        self.assertIn("Winner: Tie", json.dumps(sent["card"]))
+        self.assertEqual([method for method, _ in self.platforms.calls if method.startswith("feishu")],
+                         ["feishuWebhook"])
+        self.assertNotIn("deleteMessage", [method for method, _ in self.platforms.calls])
+        self.assertEqual(set(self.honest.auth), {None})
+        self.assertEqual(set(self.liar.auth), {None})
+
+    def test_redeem_alias_activates_pro_without_echoing_code(self):
+        expiry = self.clock.now + 3600
+        code = issue_pro_code(SECRET, expiry)
+        reply = self.send_telegram(f"/redeem {code}")
+        self.assertIn("Pro active", reply)
+        self.assertEqual(self.store.license_expiry("telegram:10"), expiry)
+        self.assertEqual(sum(method == "deleteMessage" for method, _ in self.platforms.calls), 1)
+        self.assertNotIn(code, repr(self.platforms.calls))
 
     def test_private_urls_are_rejected_before_network_io(self):
         restricted = Router(
@@ -459,60 +623,18 @@ class BotTest(unittest.TestCase):
         self.assertEqual(len(self.store.list_monitors("telegram:20")), 1)
 
     def test_feishu_verification_and_check_dispatch(self):
-        client = FeishuClient("mock-feishu-app", "mock-feishu-secret", api_base=self.api_base)
-        server = make_server("127.0.0.1", 0, VERIFY_TOKEN, self.router.dispatch, client)
-        webhook = start_server(self, server) + "/feishu"
-
-        def post(payload):
-            request = Request(
-                webhook, data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urlopen(request, timeout=10) as response:
-                return json.load(response)
-
+        webhook = self.start_feishu()
         challenge = {"type": "url_verification", "token": VERIFY_TOKEN, "challenge": "challenge123"}
-        self.assertEqual(post(challenge), {"challenge": "challenge123"})
+        self.assertEqual(post_json(webhook, challenge), {"challenge": "challenge123"})
         with self.assertRaises(HTTPError) as error:
-            post({**challenge, "token": "invalid"})
+            post_json(webhook, {**challenge, "token": "invalid"})
         error.exception.close()
         self.assertIn(error.exception.code, (401, 403))
 
-        update = {
-            "schema": "2.0",
-            "header": {
-                "event_id": "event-test-01",
-                "event_type": "im.message.receive_v1",
-                "token": VERIFY_TOKEN,
-            },
-            "event": {
-                "sender": {"sender_id": {"open_id": "ou_mock_sender"}, "sender_type": "user"},
-                "message": {
-                    "message_id": "om_mock_msg",
-                    "chat_id": "oc_mock_dm",
-                    "chat_type": "p2p",
-                    "message_type": "text",
-                    "content": json.dumps({"text": f"/check {self.honest_url} {MODEL}"}),
-                },
-            },
-        }
-        post(update)
-        self.assertTrue(self.platforms.feishu_sent.wait(10), "Feishu reply did not arrive")
-        sent = [args for method, args in self.platforms.calls if method == "feishuSend"]
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["receive_id"], "oc_mock_dm")
-        self.assert_grade(json.loads(sent[0]["content"])["text"], "A+")
-        self.platforms.feishu_sent.clear()
-        update["header"]["event_id"] = "event-test-02"
-        message = update["event"]["message"]
-        message.update(message_id="om_mock_group_msg", chat_id="oc_mock_group", chat_type="group")
-        message["content"] = json.dumps({"text": f"/check {self.honest_url} {MODEL} {API_KEY}"})
-        post(update)
-        self.assertTrue(self.platforms.feishu_sent.wait(10), "Feishu refusal did not arrive")
-        sent = [args for method, args in self.platforms.calls if method == "feishuSend"]
-        self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[1]["receive_id"], "oc_mock_group")
-        self.assertRegex(json.loads(sent[1]["content"])["text"].lower(), r"private|dm")
+        sent = self.send_feishu(webhook, f"/check {self.honest_url} {MODEL}")
+        self.assert_grade(json.loads(sent["content"])["text"], "A+")
+        sent = self.send_feishu(webhook, f"/check {self.honest_url} {MODEL} {API_KEY}", chat_type="group")
+        self.assertRegex(json.loads(sent["content"])["text"].lower(), r"private|dm")
         self.assertEqual(set(self.honest.auth), {None})
         self.assertNotIn(API_KEY, repr(self.platforms.calls))
 

@@ -1,5 +1,7 @@
 # inferdiff-bot
 
+[![CI](https://github.com/ApacheWang/inferdiff-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/ApacheWang/inferdiff-bot/actions/workflows/ci.yml)
+
 Run live relay checks from Telegram or Feishu/Lark. Python 3.11+ and `inferdiff>=0.1.1` are the only runtime requirements. Pro Watchdog repeats checks around the clock and sends alerts back to the DM that created the monitor.
 
 在 Telegram 或飞书／Lark 中检测模型中转服务。运行只需 Python 3.11+ 和 `inferdiff>=0.1.1`。Pro 定时监控全天运行，故障和恢复通知会发回创建监控的私聊。
@@ -48,14 +50,23 @@ python -m pip install --no-deps "inferdiff>=0.1.1"
 | --- | --- |
 | `/start`, `/help` | Show the command guide and privacy pledge / 查看命令与隐私说明 |
 | `/check <base_url> <model> [api_key]` | Run C1–C8 once and return the grade, median TTFT, and P0 count / 单次检测，返回评级、首 token 延迟中位数和 P0 故障数 |
-| `/activate <pro_code>` | Activate Pro in this DM until the signed expiration / 在当前私聊激活 Pro，有效期由代码签名确定 |
+| `/compare` | Compare two relays side by side / 并排对比两个中转 |
+| `/activate <pro_code>` or `/redeem <pro_code>` | Activate Pro in this DM until the signed expiration / 在当前私聊激活 Pro，有效期由代码签名确定 |
 | `/watch <label> <base_url> <model> <api_key> [interval_min]` | Add a Pro monitor and run a baseline check. The default interval is 15 minutes, with a range of 1–1440 and a quota of 10 monitors per chat. Labels with spaces can be quoted. / 添加监控并立即检测。默认 15 分钟，可选 1–1440 分钟，每个会话最多 10 个。带空格的名称可用引号。 |
 | `/monitors`, `/unwatch <id>`, `/status` | View, remove, and check the monitors and plan in this DM / 查看或删除当前私聊中的监控，查询套餐状态 |
 | `/lang zh` or `/lang en` | Set language for this chat / 设置当前会话语言 |
 
-The Grade Card uses inferdiff's native grade. Watchdog treats `F` as failed, including upstream I/O errors. It sends `FAIL` alerts, suppresses repeats during the cooldown, and sends `RECOVERED` on the next passing check. Monitoring pauses when the Pro license expires. Send keys only in DMs. `/check` keeps keys in memory for the request. `/watch` stores the key as authenticated `enc:v1` ciphertext in SQLite. Telegram key-bearing commands are deleted when platform permissions permit. Feishu retains the original user message in the chat unless the sender recalls it.
+```text
+/compare <urlA> <modelA> [keyA] | <urlB> <modelB> [keyB]
+```
 
-评级采用 inferdiff 的原始结果。`F` 代表检测失败，也包括上游连接或请求错误。定时监控会发送 `FAIL` 通知，冷却期间合并重复故障，恢复通过后发送 `RECOVERED` 通知。Pro 到期后暂停监控。请仅在私聊中发送密钥。`/check` 只在请求处理期间使用密钥，`/watch` 将密钥作为 `enc:v1` 认证密文保存到 SQLite。Telegram 会在平台权限允许时尝试删除含密钥的命令。飞书中的原始命令由发送者自行撤回。
+Put spaces around `|` and quote model names that contain spaces. Omit both keys to compare public relays in a group. The report shows each relay's grade, number of passed probes out of eight, median effective TTFT in milliseconds, and P0/P1 probe IDs. The winner is decided by higher grade, then more passes, then fewer P0 breaches and P1 warnings. Equal scores tie.
+
+请在 `|` 两侧留空格，带空格的模型名用引号括起。群聊中可省略两个密钥来对比公开中转。结果包含评级、八项检测中的通过数、有效首 token 延迟中位数（毫秒）和 P0/P1 检测编号。先比较评级，再比较通过数、P0 故障数和 P1 警告数。各项相同则为平局。
+
+The Grade Card uses inferdiff's native grade. Watchdog treats `F` as failed, including upstream I/O errors. It sends `FAIL` alerts, suppresses repeats during the cooldown, and sends `RECOVERED` on the next passing check. Monitoring pauses when the Pro license expires. Send keys only in DMs. `/check` and `/compare` keep keys in memory for the request. `/watch` stores the key as authenticated `enc:v1` ciphertext in SQLite. Telegram key-bearing commands are deleted when platform permissions permit. Feishu retains the original user message in the chat unless the sender recalls it.
+
+评级采用 inferdiff 的原始结果。`F` 代表检测失败，也包括上游连接或请求错误。定时监控会发送 `FAIL` 通知，冷却期间合并重复故障，恢复通过后发送 `RECOVERED` 通知。Pro 到期后暂停监控。请仅在私聊中发送密钥。`/check` 和 `/compare` 只在请求处理期间使用密钥，`/watch` 将密钥作为 `enc:v1` 认证密文保存到 SQLite。Telegram 会在平台权限允许时尝试删除含密钥的命令。飞书中的原始命令由发送者自行撤回。
 
 ## Configuration / 配置项
 

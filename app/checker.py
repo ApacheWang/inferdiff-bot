@@ -18,10 +18,12 @@ from urllib.parse import urlsplit
 
 
 PROBE_IDS = tuple(f"C{number}" for number in range(1, 9))
-GRADES = frozenset({"A+", "A", "B", "C", "D", "E", "F"})
+GRADES = ("F", "E", "D", "C", "B", "A", "A+")
 STATUSES = frozenset({"PASS", "WARN", "FAIL", "SKIP", "ERROR"})
 NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 MAX_WIRE_BYTES = 2 * 1024 * 1024
+RelayTarget = tuple[str, str, str | None]
+PinnedTarget = tuple[tuple[str, int], list[tuple]]
 
 
 class UnsafeTarget(ValueError):
@@ -34,6 +36,7 @@ class CheckResult:
     probes: tuple[str, ...]
     p0_count: int = 0
     ttft_ms: float | None = None
+    p1_probes: tuple[str, ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -142,8 +145,17 @@ class RelayChecker:
         _target(url, self.allow_private)
 
     def __call__(self, url: str, model: str, api_key: str | None) -> CheckResult:
-        self.validate(url)
-        request = json.dumps([url, model, api_key, self.allow_private, self.timeout]).encode("ascii")
+        return self._run(((url, model, api_key),))[0]
+
+    def compare(self, left: RelayTarget, right: RelayTarget) -> tuple[CheckResult, CheckResult]:
+        first, second = self._run((left, right))
+        return first, second
+
+    def _run(self, relays: tuple[RelayTarget, ...]) -> tuple[CheckResult, ...]:
+        for url, _, _ in relays:
+            self.validate(url)
+        request = json.dumps([relays, self.allow_private, self.timeout]).encode("ascii")
+        failure = (FAILED_CHECK,) * len(relays)
         # Do not inherit service secrets or inferdiff's OPENAI_API_KEY fallback.
         env_names = ("PATH", "SYSTEMROOT", "WINDIR", "PYTHONPATH", "SSL_CERT_FILE", "SSL_CERT_DIR")
         environment = {name: os.environ[name] for name in env_names if name in os.environ}
@@ -151,23 +163,29 @@ class RelayChecker:
             worker = subprocess.run(
                 [sys.executable, "-B", "-m", "app.checker"], input=request,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment,
-                timeout=self.deadline, check=False,
+                timeout=self.deadline * len(relays), check=False,
             )
             if worker.returncode != 0:
-                return FAILED_CHECK
+                return failure
             data = json.loads(worker.stdout)
         except (OSError, subprocess.TimeoutExpired, ValueError):
-            return FAILED_CHECK
+            return failure
         if data is None:
             raise UnsafeTarget
-        return CheckResult(data[0], tuple(data[1]), data[2], data[3])
+        return tuple(CheckResult(grade, tuple(probes), p0, ttft, tuple(p1))
+                     for grade, probes, p0, ttft, p1 in data)
 
 
-def _doctor(url: str, model: str, api_key: str | None, allow_private: bool, timeout: float) -> CheckResult:
+def _pin(url: str, allow_private: bool) -> PinnedTarget:
+    origin = _target(url, allow_private)
+    return origin, _resolve(*origin, allow_private)
+
+
+def _doctor(url: str, model: str, api_key: str | None, allow_private: bool, timeout: float,
+            *, pinned: PinnedTarget | None = None) -> CheckResult:
     from inferdiff import run_doctor
 
-    origin = _target(url, allow_private)
-    addresses = _resolve(*origin, allow_private)
+    origin, addresses = pinned if pinned is not None else _pin(url, allow_private)
     budget = _WireBudget(MAX_WIRE_BYTES)
 
     class LimitedResponse(http.client.HTTPResponse):
@@ -204,19 +222,36 @@ def _doctor(url: str, model: str, api_key: str | None, allow_private: bool, time
                 ttfts.append(ttft)
     grade = report.grade if report.grade in GRADES else "F"
     statuses = tuple(status if status in STATUSES else "ERROR" for status in statuses)
-    return CheckResult(grade, statuses, report.p0_count, statistics.median(ttfts) if ttfts else None)
+    p1 = tuple(pid for pid in PROBE_IDS if pid in probes
+               and probes[pid].status == "WARN" and probes[pid].severity == "P1")
+    return CheckResult(grade, statuses, report.p0_count, statistics.median(ttfts) if ttfts else None, p1)
 
 
 def _worker() -> None:
+    relays, allow_private, timeout = json.load(sys.stdin.buffer)
+    targets = []
     try:
-        result = _doctor(*json.load(sys.stdin.buffer))
+        # Resolve all targets before sending any probe. Each relay keeps its own DNS and wire budget.
+        for url, _, _ in relays:
+            try:
+                targets.append(_pin(url, allow_private))
+            except OSError:
+                targets.append(None)
     except UnsafeTarget:
         print("null")
         return
-    except Exception:
-        # Upstream exceptions can contain credentials, response fragments, or request data.
+
+    reports = []
+    for relay, target in zip(relays, targets):
         result = FAILED_CHECK
-    print(json.dumps([result.grade, result.probes, result.p0_count, result.ttft_ms]))
+        if target is not None:
+            try:
+                result = _doctor(*relay, allow_private, timeout, pinned=target)
+            except Exception:
+                # Upstream exceptions can contain credentials, response fragments, or request data.
+                pass
+        reports.append([result.grade, result.probes, result.p0_count, result.ttft_ms, result.p1_probes])
+    print(json.dumps(reports))
 
 
 if __name__ == "__main__":

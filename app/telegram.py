@@ -11,13 +11,12 @@ from collections.abc import Callable
 from functools import partial
 from queue import Empty, SimpleQueue
 from threading import BoundedSemaphore, Event, Lock, Thread
-from typing import TYPE_CHECKING
+from unicodedata import east_asian_width
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-if TYPE_CHECKING:
-    from .commands import Incoming
+from .commands import Comparison, Incoming, Reply
 
 
 logger = logging.getLogger(__name__)
@@ -31,6 +30,16 @@ class TelegramError(RuntimeError):
 class _NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _markdown(comparison: Comparison) -> str:
+    def width(text: str) -> int:
+        return sum(2 if east_asian_width(char) in {"F", "W"} else 1 for char in text)
+
+    left, right = comparison.columns()
+    left_width = max(map(width, left))
+    rows = "\n".join(f"{a}{' ' * (left_width - width(a) + 3)}{b}" for a, b in zip(left, right))
+    return f"*{comparison.verdict()}*\n```\n{rows}\n```\n{comparison.cta()}"
 
 
 class TelegramClient:
@@ -69,12 +78,16 @@ class TelegramClient:
             raise TelegramError("Telegram API rejected the request")
         return payload.get("result")
 
-    def send(self, owner: str, text: str) -> None:
+    def send(self, owner: str, text: Reply) -> None:
         prefix, _, chat_id = owner.partition(":")
         if prefix != "telegram" or not re.fullmatch(r"-?[0-9]+", chat_id):
             raise ValueError("Invalid Telegram chat owner")
-        self._call("sendMessage", {"chat_id": int(chat_id), "text": text,
-                                  "link_preview_options": {"is_disabled": True}})
+        body = {"chat_id": int(chat_id), "link_preview_options": {"is_disabled": True}}
+        if isinstance(text, Comparison):
+            body.update(text=_markdown(text), parse_mode="Markdown")
+        else:
+            body["text"] = text
+        self._call("sendMessage", body)
 
     def _delete(self, chat_id: int, message_id: int) -> None:
         try:
@@ -98,8 +111,6 @@ class TelegramClient:
         return " ".join([command, *parts[1:]])
 
     def _incoming(self, update: dict) -> Incoming | None:
-        from .commands import Incoming
-
         message = update.get("message")
         if not isinstance(message, dict):
             return
@@ -123,7 +134,7 @@ class TelegramClient:
         return Incoming(owner=owner, text=command, is_private=chat_type == "private",
                         delete=delete)
 
-    def _reply(self, incoming: Incoming, route: Callable[[Incoming], str]) -> None:
+    def _reply(self, incoming: Incoming, route: Callable[[Incoming], Reply]) -> None:
         try:
             reply = route(incoming)
             if reply:
@@ -159,14 +170,14 @@ class TelegramClient:
             handled += 1
         return handled
 
-    def poll_once(self, route: Callable[[Incoming], str], *, long_poll: int = 25) -> int:
+    def poll_once(self, route: Callable[[Incoming], Reply], *, long_poll: int = 25) -> int:
         def reply(incoming: Incoming) -> bool:
             self._reply(incoming, route)
             return True
 
         return self._poll(reply, long_poll)
 
-    def run(self, route: Callable[[Incoming], str], stop_event: Event) -> None:
+    def run(self, route: Callable[[Incoming], Reply], stop_event: Event) -> None:
         # Each ready owner has one worker at a time. Other chats can keep issuing commands.
         capacity = BoundedSemaphore(32)
         changed = Lock()
